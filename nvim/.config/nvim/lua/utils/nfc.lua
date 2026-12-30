@@ -9,31 +9,18 @@ function M.normalize_batch_nfd_to_nfc(texts)
     return texts
   end
 
-  local input_lines = table.concat(texts, '\n')
-  local escaped_input = input_lines:gsub("'", "'\\''")
-
-  local cmd = string.format(
-    [[python3 -c "
-import sys
-import unicodedata
-
-lines = '''%s'''.split('\n')
-for line in lines:
-    print(unicodedata.normalize('NFC', line))
-"]],
-    escaped_input
-  )
-
-  local handle = io.popen(cmd)
-  if not handle then
+  -- Pass argv and stdin directly: on Windows a shell string would go through cmd.exe,
+  -- and Python's default stdio encoding is not UTF-8.
+  local script = 'import sys, unicodedata; '
+    .. "sys.stdout.buffer.write(unicodedata.normalize('NFC', sys.stdin.buffer.read().decode('utf-8')).encode('utf-8'))"
+  local ok, result = pcall(function()
+    return vim.system({ 'python3', '-c', script }, { stdin = table.concat(texts, '\n') }):wait()
+  end)
+  if not ok or result.code ~= 0 then
     return texts
   end
 
-  local results = {}
-  for line in handle:lines() do
-    table.insert(results, line)
-  end
-  handle:close()
+  local results = vim.split(result.stdout, '\n', { plain = true })
 
   if #results ~= #texts then
     return texts
@@ -47,31 +34,34 @@ function M.get_normalized_files(opts)
   opts = opts or {}
   local cwd = opts.cwd or vim.fn.getcwd()
 
-  local fd_cmd = string.format("cd '%s' && fd --type f --hidden --exclude .git --absolute-path", cwd:gsub("'", "\\'"))
+  -- Avoid io.popen: on Windows it always uses cmd.exe, even when started from Git Bash.
+  local cmd = { 'fd', '--type', 'f', '--hidden', '--exclude', '.git', '--color', 'never', '--path-separator', '/' }
   if opts.max_depth then
-    fd_cmd = fd_cmd .. string.format(' --max-depth %d', opts.max_depth)
+    vim.list_extend(cmd, { '--max-depth', tostring(opts.max_depth) })
   end
 
-  local handle = io.popen(fd_cmd)
-  if not handle then
+  local ok, result = pcall(function()
+    return vim.system(cmd, { cwd = cwd }):wait()
+  end)
+  if not ok then
+    vim.notify('Failed to run fd: ' .. tostring(result), vim.log.levels.ERROR)
     return {}
   end
 
-  local file_paths = {}
-  local relative_paths = {}
-  for line in handle:lines() do
-    table.insert(file_paths, line)
-    local relative_path = line:gsub('^' .. cwd:gsub('([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1') .. '/', '')
-    table.insert(relative_paths, relative_path)
+  local relative_paths = vim.split(result.stdout, '\r?\n', { trimempty = true })
+  -- fd can exit non-zero with partial results (e.g. unreadable directories).
+  if result.code ~= 0 and #relative_paths == 0 then
+    vim.notify('fd failed: ' .. vim.trim(result.stderr), vim.log.levels.ERROR)
+    return {}
   end
-  handle:close()
 
   local normalized_paths = M.normalize_batch_nfd_to_nfc(relative_paths)
 
   local files = {}
-  for i, path in ipairs(file_paths) do
+  local root = cwd:gsub('[/\\]+$', '')
+  for i, path in ipairs(relative_paths) do
     table.insert(files, {
-      path = path,
+      path = root .. '/' .. path,
       display = normalized_paths[i],
       ordinal = normalized_paths[i],
     })
