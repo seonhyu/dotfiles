@@ -332,5 +332,3 @@ extract() {
 if [[ -f "$HOME/.zshrc.local" ]]; then
   source "$HOME/.zshrc.local"
 fi
-
-export PATH="$HOME/.local/bin:$PATH"
